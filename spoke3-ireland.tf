@@ -1,7 +1,8 @@
 #############################################################
 # Spoke-vpc3 (Ireland: eu-west-1) — 192.168.0.0/16
-# - Local Ireland SSM Endpoints for SSM Session Manager (regional)
-# - Inter-Region Peering + Cross-Region PHZ to Singapore HUB S3 Endpoint
+# ZERO local VPC Endpoints!
+# Uses Inter-Region Peering + Cross-Region PHZs + SSM Hybrid
+# Activation to share Singapore HUB VPC's 4 endpoints (SSM + S3).
 #############################################################
 
 data "aws_availability_zones" "ireland" {
@@ -100,85 +101,12 @@ resource "aws_route" "spoke3_to_hub" {
   depends_on = [aws_vpc_peering_connection_accepter.spoke3_accept]
 }
 
-# Local Ireland SSM Interface Endpoints (SSM control plane is regional)
-resource "aws_security_group" "spoke3_vpce_sg" {
-  provider = aws.ireland
-
-  name        = "${var.prefix}-spoke3-ssm-vpce-sg"
-  description = "Allow HTTPS (443) from Spoke3 VPC to local Ireland SSM endpoints"
-  vpc_id      = aws_vpc.spoke3.id
-
-  tags = {
-    Name        = "${var.prefix}-spoke3-ssm-vpce-sg"
-    environment = var.environment
-  }
-}
-
-resource "aws_vpc_security_group_ingress_rule" "spoke3_vpce_https" {
-  provider = aws.ireland
-
-  security_group_id = aws_security_group.spoke3_vpce_sg.id
-  cidr_ipv4         = var.spoke3_vpc_cidr
-  from_port         = 443
-  to_port           = 443
-  ip_protocol       = "tcp"
-  description       = "HTTPS from Spoke3 VPC (Ireland)"
-}
-
-resource "aws_vpc_endpoint" "spoke3_ssm" {
-  provider = aws.ireland
-
-  vpc_id              = aws_vpc.spoke3.id
-  service_name        = "com.amazonaws.${var.ireland_region}.ssm"
-  vpc_endpoint_type   = "Interface"
-  subnet_ids          = [aws_subnet.spoke3_private.id]
-  security_group_ids  = [aws_security_group.spoke3_vpce_sg.id]
-  private_dns_enabled = true
-
-  tags = {
-    Name        = "${var.prefix}-spoke3-ssm-vpce-ireland"
-    environment = var.environment
-  }
-}
-
-resource "aws_vpc_endpoint" "spoke3_ssm_messages" {
-  provider = aws.ireland
-
-  vpc_id              = aws_vpc.spoke3.id
-  service_name        = "com.amazonaws.${var.ireland_region}.ssmmessages"
-  vpc_endpoint_type   = "Interface"
-  subnet_ids          = [aws_subnet.spoke3_private.id]
-  security_group_ids  = [aws_security_group.spoke3_vpce_sg.id]
-  private_dns_enabled = true
-
-  tags = {
-    Name        = "${var.prefix}-spoke3-ssmmessages-vpce-ireland"
-    environment = var.environment
-  }
-}
-
-resource "aws_vpc_endpoint" "spoke3_ec2_messages" {
-  provider = aws.ireland
-
-  vpc_id              = aws_vpc.spoke3.id
-  service_name        = "com.amazonaws.${var.ireland_region}.ec2messages"
-  vpc_endpoint_type   = "Interface"
-  subnet_ids          = [aws_subnet.spoke3_private.id]
-  security_group_ids  = [aws_security_group.spoke3_vpce_sg.id]
-  private_dns_enabled = true
-
-  tags = {
-    Name        = "${var.prefix}-spoke3-ec2messages-vpce-ireland"
-    environment = var.environment
-  }
-}
-
-# Spoke3 EC2 Security Group
+# Spoke3 EC2 Security Group (No Inbound, Outbound 443 -> Singapore HUB VPC only)
 resource "aws_security_group" "spoke3_ec2_sg" {
   provider = aws.ireland
 
   name        = "${var.prefix}-spoke3-ec2-sg"
-  description = "No inbound. Outbound 443 to Ireland SSM endpoints and Singapore HUB S3 endpoint."
+  description = "No inbound. Outbound HTTPS (443) to Singapore HUB VPC endpoints only."
   vpc_id      = aws_vpc.spoke3.id
 
   tags = {
@@ -187,18 +115,7 @@ resource "aws_security_group" "spoke3_ec2_sg" {
   }
 }
 
-resource "aws_vpc_security_group_egress_rule" "spoke3_to_local_ssm" {
-  provider = aws.ireland
-
-  security_group_id            = aws_security_group.spoke3_ec2_sg.id
-  referenced_security_group_id = aws_security_group.spoke3_vpce_sg.id
-  from_port                    = 443
-  to_port                      = 443
-  ip_protocol                  = "tcp"
-  description                  = "HTTPS to local Ireland SSM endpoints"
-}
-
-resource "aws_vpc_security_group_egress_rule" "spoke3_to_hub_s3" {
+resource "aws_vpc_security_group_egress_rule" "spoke3_to_hub_https" {
   provider = aws.ireland
 
   security_group_id = aws_security_group.spoke3_ec2_sg.id
@@ -206,7 +123,7 @@ resource "aws_vpc_security_group_egress_rule" "spoke3_to_hub_s3" {
   from_port         = 443
   to_port           = 443
   ip_protocol       = "tcp"
-  description       = "HTTPS cross-region to Singapore HUB S3 Interface Endpoint"
+  description       = "HTTPS cross-region to Singapore HUB VPC (SSM + S3 endpoints)"
 }
 
 data "aws_ami" "al2023_ireland" {
@@ -242,9 +159,36 @@ resource "aws_instance" "spoke3" {
   instance_type               = var.instance_type
   subnet_id                   = aws_subnet.spoke3_private.id
   private_ip                  = "192.168.1.201"
-  iam_instance_profile        = aws_iam_instance_profile.spoke_ssm_profile.name
   vpc_security_group_ids      = [aws_security_group.spoke3_ec2_sg.id]
   associate_public_ip_address = false
+  # Intentionally omit iam_instance_profile so amazon-ssm-agent uses the
+  # Singapore hybrid activation identity (mi-...) without EC2 identity conflict.
+
+  metadata_options {
+    http_tokens = "required"
+  }
+
+  user_data = <<-EOF
+    #!/bin/bash
+    exec > /var/log/user-data.log 2>&1
+    set -x
+
+    systemctl stop amazon-ssm-agent
+
+    for i in $(seq 1 30); do
+      if amazon-ssm-agent -register -y \
+           -code "${aws_ssm_activation.remote_spokes.activation_code}" \
+           -id "${aws_ssm_activation.remote_spokes.id}" \
+           -region "${var.hub_region}"; then
+        echo "SSM hybrid registration OK (attempt $i)"
+        break
+      fi
+      echo "SSM hybrid registration failed (attempt $i), retrying in 10s..."
+      sleep 10
+    done
+
+    systemctl start amazon-ssm-agent
+  EOF
 
   tags = {
     Name        = "private-instance03-ireland"
@@ -255,10 +199,13 @@ resource "aws_instance" "spoke3" {
   depends_on = [
     aws_route.hub_to_spoke3,
     aws_route.spoke3_to_hub,
-    aws_vpc_endpoint.spoke3_ssm,
-    aws_vpc_endpoint.spoke3_ssm_messages,
-    aws_vpc_endpoint.spoke3_ec2_messages,
+    aws_vpc_endpoint.hub_ssm,
+    aws_vpc_endpoint.hub_ssm_messages,
+    aws_vpc_endpoint.hub_ec2_messages,
     aws_vpc_endpoint.hub_s3_interface,
+    aws_route53_record.ssm,
+    aws_route53_record.ssm_messages,
+    aws_route53_record.ec2_messages,
     aws_route53_record.s3_apex,
     aws_route53_record.s3_wildcard
   ]

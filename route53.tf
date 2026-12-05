@@ -1,21 +1,39 @@
 #############################################################
-# Route 53 Private Hosted Zones
-# - SSM PHZs: shared between Singapore HUB + Spoke1 (regional)
-# - S3 PHZ: shared across ALL 3 REGIONS (SG, Tokyo, Ireland)
+# Route 53 Private Hosted Zones (Associated with ALL 4 VPCs
+# across Singapore, Tokyo, and Ireland)
 #############################################################
 
-# 1. SSM PHZ (Singapore HUB + Spoke1)
+locals {
+  all_vpcs = {
+    hub = {
+      vpc_id     = aws_vpc.hub.id
+      vpc_region = var.hub_region
+    }
+    spoke1 = {
+      vpc_id     = aws_vpc.spoke1.id
+      vpc_region = var.hub_region
+    }
+    spoke2 = {
+      vpc_id     = aws_vpc.spoke2.id
+      vpc_region = var.tokyo_region
+    }
+    spoke3 = {
+      vpc_id     = aws_vpc.spoke3.id
+      vpc_region = var.ireland_region
+    }
+  }
+}
+
+# 1. SSM PHZ (Singapore HUB + Spoke1 SG + Spoke2 Tokyo + Spoke3 Ireland)
 resource "aws_route53_zone" "ssm" {
   name = "ssm.${var.hub_region}.amazonaws.com"
 
-  vpc {
-    vpc_id     = aws_vpc.hub.id
-    vpc_region = var.hub_region
-  }
-
-  vpc {
-    vpc_id     = aws_vpc.spoke1.id
-    vpc_region = var.hub_region
+  dynamic "vpc" {
+    for_each = local.all_vpcs
+    content {
+      vpc_id     = vpc.value.vpc_id
+      vpc_region = vpc.value.vpc_region
+    }
   }
 
   tags = {
@@ -36,18 +54,16 @@ resource "aws_route53_record" "ssm" {
   }
 }
 
-# 2. SSM Messages PHZ (Singapore HUB + Spoke1)
+# 2. SSM Messages PHZ (All 3 Regions)
 resource "aws_route53_zone" "ssm_messages" {
   name = "ssmmessages.${var.hub_region}.amazonaws.com"
 
-  vpc {
-    vpc_id     = aws_vpc.hub.id
-    vpc_region = var.hub_region
-  }
-
-  vpc {
-    vpc_id     = aws_vpc.spoke1.id
-    vpc_region = var.hub_region
+  dynamic "vpc" {
+    for_each = local.all_vpcs
+    content {
+      vpc_id     = vpc.value.vpc_id
+      vpc_region = vpc.value.vpc_region
+    }
   }
 
   tags = {
@@ -68,18 +84,16 @@ resource "aws_route53_record" "ssm_messages" {
   }
 }
 
-# 3. EC2 Messages PHZ (Singapore HUB + Spoke1)
+# 3. EC2 Messages PHZ (All 3 Regions)
 resource "aws_route53_zone" "ec2_messages" {
   name = "ec2messages.${var.hub_region}.amazonaws.com"
 
-  vpc {
-    vpc_id     = aws_vpc.hub.id
-    vpc_region = var.hub_region
-  }
-
-  vpc {
-    vpc_id     = aws_vpc.spoke1.id
-    vpc_region = var.hub_region
+  dynamic "vpc" {
+    for_each = local.all_vpcs
+    content {
+      vpc_id     = vpc.value.vpc_id
+      vpc_region = vpc.value.vpc_region
+    }
   }
 
   tags = {
@@ -100,28 +114,16 @@ resource "aws_route53_record" "ec2_messages" {
   }
 }
 
-# 4. Cross-Region S3 PHZ (Singapore HUB + Spoke1 SG + Spoke2 Tokyo + Spoke3 Ireland)
+# 4. S3 PHZ (All 3 Regions — apex + wildcard)
 resource "aws_route53_zone" "s3" {
   name = "s3.${var.hub_region}.amazonaws.com"
 
-  vpc {
-    vpc_id     = aws_vpc.hub.id
-    vpc_region = var.hub_region
-  }
-
-  vpc {
-    vpc_id     = aws_vpc.spoke1.id
-    vpc_region = var.hub_region
-  }
-
-  vpc {
-    vpc_id     = aws_vpc.spoke2.id
-    vpc_region = var.tokyo_region
-  }
-
-  vpc {
-    vpc_id     = aws_vpc.spoke3.id
-    vpc_region = var.ireland_region
+  dynamic "vpc" {
+    for_each = local.all_vpcs
+    content {
+      vpc_id     = vpc.value.vpc_id
+      vpc_region = vpc.value.vpc_region
+    }
   }
 
   tags = {

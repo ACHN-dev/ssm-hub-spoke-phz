@@ -120,6 +120,10 @@ resource "aws_instance" "spoke1" {
   vpc_security_group_ids      = [aws_security_group.spoke1_ec2_sg.id]
   associate_public_ip_address = false
 
+  metadata_options {
+    http_tokens = "required"
+  }
+
   tags = {
     Name        = "private-instance01-singapore"
     Spoke       = "spoke1"
